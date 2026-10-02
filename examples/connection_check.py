@@ -29,8 +29,8 @@ def main():
     signal.signal(signal.SIGINT, signal_handler)
 
     # Get broker configuration from environment variables with defaults
-    hostname = os.getenv("MQTT_HOSTNAME", "smokecloud.vivint.com")
-    port = int(os.getenv("MQTT_PORT", "8883"))
+    hostname = os.getenv("MQTT_HOSTNAME", "localhost")
+    port = int(os.getenv("MQTT_PORT", "1883"))
     username = os.getenv("MQTT_USERNAME")
     password = os.getenv("MQTT_PASSWORD")
     credentials = None
