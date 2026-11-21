@@ -161,11 +161,32 @@ class TestMockConnection(unittest.TestCase):
 
     def test_unsubscribe(self):
         """Test unsubscribing."""
-        sub_id = self.conn.subscribe("test/topic")
+        self.conn.subscribe("test/topic")
         self.assertEqual(self.conn.get_subscription_count(), 1)
 
-        self.conn.unsubscribe(sub_id)
+        self.conn.unsubscribe("test/topic")
         self.assertEqual(self.conn.get_subscription_count(), 0)
+
+    def test_unsubscribe_unknown_topic_is_noop(self):
+        """Unsubscribing from a topic that was never subscribed does nothing."""
+        self.conn.subscribe("test/topic")
+        self.conn.unsubscribe("other/topic")
+        self.assertEqual(self.conn.get_subscription_count(), 1)
+
+    def test_unsubscribe_removes_callbacks(self):
+        """After unsubscribing, the subscription's callbacks no longer fire."""
+        received: list = []
+        self.conn.subscribe("test/topic", callback=received.append)
+        self.conn.unsubscribe("test/topic")
+        self.conn.simulate_message(Message(topic="test/topic", payload=b"x", qos=0))
+        self.assertEqual(received, [])
+
+    def test_resubscribe_after_unsubscribe(self):
+        """A topic can be subscribed again after being unsubscribed."""
+        self.conn.subscribe("test/topic")
+        self.conn.unsubscribe("test/topic")
+        self.conn.subscribe("test/topic")
+        self.assertEqual(self.conn.get_subscription_count(), 1)
 
     def test_thread_safety(self):
         """Test thread safety of mock connection."""

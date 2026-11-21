@@ -181,6 +181,20 @@ class Mqtt5Connection(IBrokerConnection):
                 except Empty:
                     break
                 else:
+                    # An unsubscribe will remove the callback, so we verify
+                    # that the callback exists as an indicator that we
+                    # still want to subscribe.
+                    with self._message_handling_lock:
+                        still_wanted = (
+                            pending_subscr.subscription_id
+                            in self._subscription_callbacks
+                        )
+                    if not still_wanted:
+                        self._logger.debug(
+                            "Skipping subscription to %s, it was unsubscribed before connecting",
+                            pending_subscr.topic,
+                        )
+                        continue
                     self._logger.debug(
                         "Connected and subscribing to %s as subscription_id=%d",
                         pending_subscr.topic,
@@ -282,6 +296,26 @@ class Mqtt5Connection(IBrokerConnection):
             self._logger.debug("Pending subscription to %s", topic)
             self._queued_subscriptions.put(self.PendingSubscription(topic, sub_id, qos))
         return sub_id
+
+    def unsubscribe(self, topic: str) -> None:
+        """Unsubscribes from a topic and removes all callbacks registered for it.
+
+        If the connection is not established, any subscription to the topic that is still
+        queued is dropped so it is never sent to the broker.
+        """
+        with self._message_handling_lock:
+            sub_id = self._subscription_ids_by_topic.pop(topic, None)
+            if sub_id is None:
+                self._logger.debug(
+                    "Not subscribed to %s, nothing to unsubscribe", topic
+                )
+                return
+            self._subscription_callbacks.pop(sub_id, None)
+        if self._connected:
+            self._logger.debug("Unsubscribing from %s", topic)
+            self._client.unsubscribe(topic)
+        else:
+            self._logger.debug("Dropping pending subscription to %s", topic)
 
     def is_topic_sub(self, topic: str, sub: str) -> bool:
         return topic_matches_sub(sub, topic)

@@ -162,14 +162,14 @@ class MockConnection(IBrokerConnection):
         with self._lock:
             return self._connected
 
-    def unsubscribe(self, subscription_id: int) -> None:
+    def unsubscribe(self, topic: str) -> None:
         """
-        Helper method to unsubscribe by subscription ID.
-        Not part of the interface but useful for testing.
+        Unsubscribes from the provided topic and removes any callbacks registered for it.
         """
         with self._lock:
-            if subscription_id in self._subscriptions:
-                del self._subscriptions[subscription_id]
+            sub_id = self._topic_to_sub_id.pop(topic, None)
+            if sub_id is not None:
+                self._subscriptions.pop(sub_id, None)
 
     def get_subscription_count(self) -> int:
         """
