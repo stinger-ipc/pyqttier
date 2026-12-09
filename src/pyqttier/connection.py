@@ -69,6 +69,9 @@ class Mqtt5Connection(IBrokerConnection):
                 dict()
             )  # type: Dict[int, List[MessageCallback]]
             self._subscription_ids_by_topic = dict()  # type: Dict[str, int]
+            # Registry of every active subscription (topic -> (subscription_id, qos)),
+            # used to replay subscriptions when the broker has no saved session.
+            self._subscription_registry = dict()  # type: Dict[str, Tuple[int, int]]
             self._message_callbacks = []  # type: List[MessageCallback]
 
         self._publishing_lock = threading.Lock()
@@ -92,6 +95,7 @@ class Mqtt5Connection(IBrokerConnection):
         )
         self._client.enable_logger()
         self._client.on_connect = self._on_connect
+        self._client.on_disconnect = self._on_disconnect
         self._client.on_message = self._on_message
         self._client.on_publish = self.on_publish_complete
         if self._lwt:
@@ -175,38 +179,9 @@ class Mqtt5Connection(IBrokerConnection):
             self._logger.info(
                 "Connected to %s:%d", self._transport.host_or_path, self._transport.port
             )
-            while not self._queued_subscriptions.empty():
-                try:
-                    pending_subscr = self._queued_subscriptions.get_nowait()
-                except Empty:
-                    break
-                else:
-                    # An unsubscribe will remove the callback, so we verify
-                    # that the callback exists as an indicator that we
-                    # still want to subscribe.
-                    with self._message_handling_lock:
-                        still_wanted = (
-                            pending_subscr.subscription_id
-                            in self._subscription_callbacks
-                        )
-                    if not still_wanted:
-                        self._logger.debug(
-                            "Skipping subscription to %s, it was unsubscribed before connecting",
-                            pending_subscr.topic,
-                        )
-                        continue
-                    self._logger.debug(
-                        "Connected and subscribing to %s as subscription_id=%d",
-                        pending_subscr.topic,
-                        pending_subscr.subscription_id,
-                    )
-                    sub_props = MqttProperties(PacketTypes.SUBSCRIBE)
-                    sub_props.SubscriptionIdentifier = pending_subscr.subscription_id
-                    self._client.subscribe(
-                        pending_subscr.topic,
-                        qos=pending_subscr.qos,
-                        properties=sub_props,
-                    )
+            self._restore_subscriptions(
+                session_present=bool(getattr(flags, "session_present", False))
+            )
             while not self._queued_messages.empty():
                 try:
                     msg = self._queued_messages.get_nowait()
@@ -233,6 +208,60 @@ class Mqtt5Connection(IBrokerConnection):
                     "Connection failed with reason code %s", str(reason_code)
                 )
             self._connected = False
+
+    def _on_disconnect(self, client, userdata, flags, reason_code, properties):
+        self._connected = False
+        self._logger.warning(
+            "Disconnected from %s:%d (reason: %s)",
+            self._transport.host_or_path,
+            self._transport.port,
+            str(reason_code),
+        )
+
+    def _restore_subscriptions(self, session_present: bool) -> None:
+        """Called on every successful connect to (re)establish subscriptions.
+
+        If the broker reports no saved session (always true for the first connect, and also
+        after a reconnect when the broker restarted or the session expired), then it has
+        forgotten every subscription, so all active subscriptions are replayed.  If the broker
+        kept the session, only subscriptions that were queued while disconnected are sent.
+        """
+        queued = []  # type: List[Mqtt5Connection.PendingSubscription]
+        while True:
+            try:
+                queued.append(self._queued_subscriptions.get_nowait())
+            except Empty:
+                break
+
+        with self._message_handling_lock:
+            if session_present:
+                # An unsubscribe removes the callbacks, so their presence indicates
+                # that we still want to subscribe.
+                to_subscribe = [
+                    pending
+                    for pending in queued
+                    if pending.subscription_id in self._subscription_callbacks
+                ]
+            else:
+                to_subscribe = [
+                    self.PendingSubscription(topic, sub_id, qos)
+                    for topic, (sub_id, qos) in self._subscription_registry.items()
+                ]
+
+        for pending_subscr in to_subscribe:
+            self._logger.debug(
+                "Connected and subscribing to %s as subscription_id=%d (session_present=%s)",
+                pending_subscr.topic,
+                pending_subscr.subscription_id,
+                session_present,
+            )
+            sub_props = MqttProperties(PacketTypes.SUBSCRIBE)
+            sub_props.SubscriptionIdentifier = pending_subscr.subscription_id
+            self._client.subscribe(
+                pending_subscr.topic,
+                qos=pending_subscr.qos,
+                properties=sub_props,
+            )
 
     def on_publish_complete(
         self, client, userdata, mid, reason_code=None, properties=None
@@ -280,6 +309,7 @@ class Mqtt5Connection(IBrokerConnection):
 
             sub_id = self.get_next_subscription_id()
             self._subscription_ids_by_topic[topic] = sub_id
+            self._subscription_registry[topic] = (sub_id, qos)
             self._subscription_callbacks[sub_id] = []
             if callback is not None:
                 self._subscription_callbacks[sub_id].append(callback)
@@ -311,6 +341,7 @@ class Mqtt5Connection(IBrokerConnection):
                 )
                 return
             self._subscription_callbacks.pop(sub_id, None)
+            self._subscription_registry.pop(topic, None)
         if self._connected:
             self._logger.debug("Unsubscribing from %s", topic)
             self._client.unsubscribe(topic)
