@@ -44,6 +44,29 @@ msg = Message(topic="sensors/temperature", payload=b"23.5", qos=1)
 conn.publish(msg)
 ```
 
+### Local delivery (in-process messaging)
+
+By default every published message goes to the broker, and a message that matches one of this
+connection's own subscriptions comes back from the broker before its callback runs.  For
+in-process messaging that is a full round trip through the broker.  Pass `local_delivery=True` to
+skip it:
+
+```python
+conn = Mqtt5Connection(transport=transport, client_id="my-client", local_delivery=True)
+```
+
+In this mode subscriptions use the MQTT 5 `NO_LOCAL` option, so the broker does not echo our own
+messages back, and each published message is handed directly to the callbacks of our matching
+subscriptions.  The message is still published to the broker for other clients.  Differences to be
+aware of:
+
+- Local callbacks run on a dedicated `pyqttier-local-dispatch` thread, not inside `publish()`.
+- Local subscribers get the message immediately, even while disconnected from the broker.  Only the
+  send to the broker waits in the queue.
+- The broker's access rules are not applied to local delivery.
+- Locally delivered messages have `retain=False`, and a QoS no higher than the subscription's.
+- Shared subscriptions (`$share/...`) cannot use `NO_LOCAL`, so they are still served by the broker.
+
 ### Testing with MockConnection
 
 ```python

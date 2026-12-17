@@ -4,14 +4,16 @@ import threading
 import uuid
 from typing import Optional, Tuple, Union, Dict, List  # noqa: F401
 from paho.mqtt.client import Client as MqttClient, topic_matches_sub
+from paho.mqtt.matcher import MQTTMatcher
+from paho.mqtt.subscribeoptions import SubscribeOptions
 from paho.mqtt.enums import MQTTProtocolVersion, CallbackAPIVersion
 from paho.mqtt.properties import Properties as MqttProperties
 from paho.mqtt.packettypes import PacketTypes
 from queue import Queue, Empty
-from pystingerconniface import IBrokerConnection, Message, MessageCallback
+from pystingerconniface import ContentType, IBrokerConnection, Message, MessageCallback
 from .transport import MqttTransport, MqttTransportType
 from .lwt import OnlinePresence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 logging.basicConfig(level=logging.DEBUG)
 
@@ -37,8 +39,20 @@ class Mqtt5Connection(IBrokerConnection):
             bool, Optional[OnlinePresence]
         ] = None,  # False means that no online presence or LWT should be used and True means use default
         credentials: Optional[Tuple[str, str]] = None,
+        local_delivery: bool = False,
     ):
+        """
+        local_delivery:
+            False (default): every published message goes to the broker, and messages that match
+            one of our own subscriptions come back from the broker and are handled then.
+            True: subscriptions are made with the MQTT 5 NO_LOCAL option so the broker does not
+            echo our own messages back.  Instead, each published message is handed directly to the
+            callbacks of our matching subscriptions, on a dedicated dispatch thread.  Messages
+            are still published to the broker for other clients.  Shared subscriptions
+            ($share/...) cannot use NO_LOCAL, so they keep being served by the broker.
+        """
         self._logger = logging.getLogger("MqttConnection")
+        self._local_delivery = local_delivery
         self._transport = transport
         self._client_id = client_id or str(uuid.uuid4())
         self._username = credentials[0] if credentials is not None else None
@@ -73,6 +87,19 @@ class Mqtt5Connection(IBrokerConnection):
             # used to replay subscriptions when the broker has no saved session.
             self._subscription_registry = dict()  # type: Dict[str, Tuple[int, int]]
             self._message_callbacks = []  # type: List[MessageCallback]
+            # Index of non-shared subscriptions (topic filter -> (subscription_id, qos)),
+            # used to find the subscriptions a locally published message matches.
+            self._subscription_matcher = MQTTMatcher()
+
+        self._local_queue = Queue()  # type: Queue[Optional[Message]]
+        self._local_thread = None  # type: Optional[threading.Thread]
+        if self._local_delivery:
+            self._local_thread = threading.Thread(
+                target=self._local_dispatch_loop,
+                name="pyqttier-local-dispatch",
+                daemon=True,
+            )
+            self._local_thread.start()
 
         self._publishing_lock = threading.Lock()
         with self._publishing_lock:
@@ -121,6 +148,8 @@ class Mqtt5Connection(IBrokerConnection):
 
     def __del__(self):
         self._logger.debug("Destructor called for MqttConnection %s", self._client_id)
+        if getattr(self, "_local_thread", None) is not None:
+            self._local_queue.put(None)
         if self._lwt:
             self._client.publish(**self._lwt.offline.paho_kwargs()).wait_for_publish()
         self._client.disconnect()
@@ -149,7 +178,10 @@ class Mqtt5Connection(IBrokerConnection):
         self._logger.debug(
             "Got a message to %s : %s", msg.topic, msg.payload.decode(errors="replace")
         )
-        message = Message.from_paho_message(msg)
+        self._dispatch(Message.from_paho_message(msg))
+
+    def _dispatch(self, message: Message) -> None:
+        """Runs the callbacks for a message, whether it came from the broker or was delivered locally."""
         if len(message.subscription_ids) > 0:
             for sub_id in message.subscription_ids:
                 with self._message_handling_lock:
@@ -172,6 +204,62 @@ class Mqtt5Connection(IBrokerConnection):
         with self._message_handling_lock:
             for callback in self._message_callbacks:
                 callback(message)
+
+    def _local_dispatch_loop(self) -> None:
+        while True:
+            message = self._local_queue.get()
+            if message is None:
+                return
+            try:
+                self._dispatch(message)
+            except Exception:
+                self._logger.exception(
+                    "Exception in callback for locally delivered message to %s",
+                    message.topic,
+                )
+
+    def _deliver_locally(self, message: Message) -> None:
+        """Queues a published message for the callbacks of our matching subscriptions.
+
+        One copy is queued per matching subscription, each carrying only that subscription's
+        identifier, so every overlapping subscription's callbacks run.
+        """
+        with self._message_handling_lock:
+            matches = list(self._subscription_matcher.iter_match(message.topic))
+        for sub_id, sub_qos in matches:
+            self._local_queue.put(
+                replace(
+                    message,
+                    retain=False,
+                    qos=min(message.qos, sub_qos),
+                    subscription_ids=[sub_id],
+                    user_properties=dict(message.user_properties or {}),
+                    content_type=(
+                        ContentType(message.content_type)
+                        if message.content_type is not None
+                        else None
+                    ),
+                )
+            )
+
+    def _send_subscribe(self, topic: str, sub_id: int, qos: int) -> None:
+        """Sends a SUBSCRIBE to the broker.
+
+        With local delivery enabled, the subscription uses NO_LOCAL (except for shared
+        subscriptions, which cannot) and asks the broker to send retained messages on subscribe,
+        since retained messages are never delivered through the local path.
+        """
+        sub_props = MqttProperties(PacketTypes.SUBSCRIBE)
+        sub_props.SubscriptionIdentifier = sub_id
+        if self._local_delivery:
+            options = SubscribeOptions(
+                qos=qos,
+                noLocal=not topic.startswith("$share/"),
+                retainHandling=SubscribeOptions.RETAIN_SEND_ON_SUBSCRIBE,
+            )
+        else:
+            options = SubscribeOptions(qos=qos)
+        self._client.subscribe(topic, options=options, properties=sub_props)
 
     def _on_connect(self, client, userdata, flags, reason_code, properties):
         if reason_code == 0:  # Connection successful
@@ -255,12 +343,10 @@ class Mqtt5Connection(IBrokerConnection):
                 pending_subscr.subscription_id,
                 session_present,
             )
-            sub_props = MqttProperties(PacketTypes.SUBSCRIBE)
-            sub_props.SubscriptionIdentifier = pending_subscr.subscription_id
-            self._client.subscribe(
+            self._send_subscribe(
                 pending_subscr.topic,
-                qos=pending_subscr.qos,
-                properties=sub_props,
+                pending_subscr.subscription_id,
+                pending_subscr.qos,
             )
 
     def on_publish_complete(
@@ -279,6 +365,8 @@ class Mqtt5Connection(IBrokerConnection):
     def publish(self, message: Message) -> Future:
         """Publish a message to mqtt, or queue it if not connected yet.  Returns a Future that completes when the message is published."""
         fut = Future()  # type: Future
+        if self._local_delivery:
+            self._deliver_locally(message)
         if self._connected:
             self._logger.info("Publishing %s", message.topic)
             msg_info = self._client.publish(**message.paho_kwargs())
@@ -310,6 +398,8 @@ class Mqtt5Connection(IBrokerConnection):
             sub_id = self.get_next_subscription_id()
             self._subscription_ids_by_topic[topic] = sub_id
             self._subscription_registry[topic] = (sub_id, qos)
+            if not topic.startswith("$share/"):
+                self._subscription_matcher[topic] = (sub_id, qos)
             self._subscription_callbacks[sub_id] = []
             if callback is not None:
                 self._subscription_callbacks[sub_id].append(callback)
@@ -319,9 +409,7 @@ class Mqtt5Connection(IBrokerConnection):
                 )
         if self._connected:
             self._logger.debug("Subscribing to %s", topic)
-            sub_props = MqttProperties(PacketTypes.SUBSCRIBE)
-            sub_props.SubscriptionIdentifier = sub_id
-            self._client.subscribe(topic, qos=qos, properties=sub_props)
+            self._send_subscribe(topic, sub_id, qos)
         else:
             self._logger.debug("Pending subscription to %s", topic)
             self._queued_subscriptions.put(self.PendingSubscription(topic, sub_id, qos))
@@ -342,6 +430,8 @@ class Mqtt5Connection(IBrokerConnection):
                 return
             self._subscription_callbacks.pop(sub_id, None)
             self._subscription_registry.pop(topic, None)
+            if not topic.startswith("$share/"):
+                del self._subscription_matcher[topic]
         if self._connected:
             self._logger.debug("Unsubscribing from %s", topic)
             self._client.unsubscribe(topic)
