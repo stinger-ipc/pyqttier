@@ -37,8 +37,7 @@ def client(conn: Mqtt5Connection) -> Any:
 
 def no_local_by_topic(conn: Mqtt5Connection) -> dict:
     return {
-        c.args[0]: c.kwargs["options"].noLocal
-        for c in client(conn).subscribe.call_args_list
+        c[0][0]: c[1]["options"].noLocal for c in client(conn).subscribe.call_args_list
     }
 
 
@@ -71,14 +70,14 @@ class TestSubscribeOptions(unittest.TestCase):
         connack(conn)
         conn.subscribe("a/b", lambda m: None, qos=2)
         self.assertEqual(no_local_by_topic(conn), {"a/b": True})
-        self.assertEqual(client(conn).subscribe.call_args.kwargs["options"].QoS, 2)
+        self.assertEqual(client(conn).subscribe.call_args[1]["options"].QoS, 2)
 
     def test_local_delivery_sends_retained_messages_on_subscribe(self):
         conn = make_connection(local_delivery=True)
         self.addCleanup(conn._local_queue.put, None)
         connack(conn)
         conn.subscribe("a/b", lambda m: None)
-        options = client(conn).subscribe.call_args.kwargs["options"]
+        options = client(conn).subscribe.call_args[1]["options"]
         self.assertEqual(
             options.retainHandling, SubscribeOptions.RETAIN_SEND_ON_SUBSCRIBE
         )

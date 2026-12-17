@@ -28,7 +28,7 @@ def mock_client(conn: Mqtt5Connection) -> Any:
 
 
 def subscribed_topics(conn: Mqtt5Connection) -> list:
-    return [c.args[0] for c in mock_client(conn).subscribe.call_args_list]
+    return [c[0][0] for c in mock_client(conn).subscribe.call_args_list]
 
 
 class TestReconnectResubscribe(unittest.TestCase):
@@ -49,8 +49,8 @@ class TestReconnectResubscribe(unittest.TestCase):
         connack(conn, session_present=False)
         self.assertEqual(subscribed_topics(conn), ["a/b"])
         call = mock_client(conn).subscribe.call_args
-        self.assertEqual(call.kwargs["options"].QoS, 2)
-        sub_id = call.kwargs["properties"].SubscriptionIdentifier
+        self.assertEqual(call[1]["options"].QoS, 2)
+        sub_id = call[1]["properties"].SubscriptionIdentifier
         sub_id = sub_id[0] if isinstance(sub_id, list) else sub_id
         self.assertEqual(sub_id, conn._subscription_ids_by_topic["a/b"])
 
