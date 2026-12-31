@@ -49,7 +49,7 @@ class TestClose(unittest.TestCase):
 
         paho.unsubscribe.assert_has_calls([call("a/b"), call("c/d")], any_order=True)
         paho.publish.assert_called_once()
-        publish_kwargs = paho.publish.call_args.kwargs
+        publish_args, publish_kwargs = paho.publish.call_args
         self.assertEqual(publish_kwargs["topic"], f"client/{conn.client_id}/online")
         self.assertEqual(publish_kwargs["payload"], b'{"online":false}')
         wait_args, wait_kwargs = paho.publish.return_value.wait_for_publish.call_args
