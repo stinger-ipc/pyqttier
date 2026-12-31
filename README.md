@@ -67,6 +67,41 @@ aware of:
 - Locally delivered messages have `retain=False`, and a QoS no higher than the subscription's.
 - Shared subscriptions (`$share/...`) cannot use `NO_LOCAL`, so they are still served by the broker.
 
+### Closing a connection
+
+Call `close()` when you no longer need a connection. It is safe to call more than once.
+
+```python
+conn = Mqtt5Connection(transport=transport, client_id="my-client")
+try:
+    conn.subscribe("sensors/temperature", callback=on_message)
+    conn.publish(Message(topic="sensors/temperature", payload=b"23.5", qos=1))
+finally:
+    conn.close()
+```
+
+`close()` clears callbacks and subscriptions, stops the local dispatch thread, unsubscribes active
+topics, publishes the offline presence message when connected, disconnects from the broker, stops
+the paho network loop, and sets the paho callbacks to `None`. Pending publish futures fail with
+`RuntimeError`.
+
+The `__del__` finalizer calls `close()` as a fallback. Call `close()` explicitly instead of
+relying on garbage collection: while the connection is open, the paho network loop and its
+callbacks keep the connection object alive.
+
+Use `remove_message_callback(callback)` to remove all global callbacks equal to `callback`.
+`unsubscribe(topic)` removes the subscription and its callbacks. After `close()`, `publish()`,
+`subscribe()` and `add_message_callback()` raise `RuntimeError`; `unsubscribe()`,
+`remove_message_callback()` and `close()` do nothing.
+
+A connection with a fixed `client_id` must be closed before another connection uses that
+`client_id`. If two live connections use the same `client_id`, the broker disconnects one when
+the other connects. Both connections then reconnect and fight over the session. Close the old
+connection first, then create the new one.
+
+`MockConnection` has the same `close()` and `remove_message_callback()` methods and the same
+post-close behavior.
+
 ### Testing with MockConnection
 
 ```python

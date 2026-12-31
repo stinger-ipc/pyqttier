@@ -14,6 +14,7 @@ class MockConnection(IBrokerConnection):
 
     def __init__(self) -> None:
         self._connected = True
+        self._closed = False
         self._subscriptions = {}  # type: Dict[int, Tuple[str, List[MessageCallback]]]
         self._topic_to_sub_id = {}  # type: Dict[str, int]
         self._message_callbacks = []  # type: List[MessageCallback]
@@ -30,6 +31,22 @@ class MockConnection(IBrokerConnection):
     @property
     def online_topic(self) -> Optional[str]:
         return None
+
+    def close(self) -> None:
+        """Closes the mock connection and releases callbacks and subscriptions.
+
+        Safe to call more than once.  After close, publish(), subscribe() and
+        add_message_callback() raise RuntimeError; unsubscribe(),
+        remove_message_callback() and close() do nothing.
+        """
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            self._connected = False
+            self._subscriptions.clear()
+            self._topic_to_sub_id.clear()
+            self._message_callbacks.clear()
 
     @property
     def published_messages(self) -> List[Message]:
@@ -62,7 +79,8 @@ class MockConnection(IBrokerConnection):
     def set_connected(self, connected: bool) -> "MockConnection":
         """Sets the connection status for testing."""
         with self._lock:
-            self._connected = connected
+            if not self._closed:
+                self._connected = connected
         return self
 
     def simulate_message(self, message: Message) -> None:
@@ -72,6 +90,8 @@ class MockConnection(IBrokerConnection):
         """
         self._logger.debug("Simulating incoming message on topic: %s", message.topic)
         with self._lock:
+            if self._closed:
+                return
             # Check subscription-specific callbacks
             for sub_id, (topic_filter, callbacks) in self._subscriptions.items():
                 if self.is_topic_sub(message.topic, topic_filter):
@@ -95,6 +115,8 @@ class MockConnection(IBrokerConnection):
         """
         self._logger.debug("Publishing message to topic: %s", message.topic)
         with self._lock:
+            if self._closed:
+                raise RuntimeError("Connection is closed")
             self._published_messages.append(message)
 
         future: Future = Future()
@@ -109,6 +131,8 @@ class MockConnection(IBrokerConnection):
         """
         self._logger.debug("Subscribe to topic: %s", topic)
         with self._lock:
+            if self._closed:
+                raise RuntimeError("Connection is closed")
             if topic in self._topic_to_sub_id:
                 sub_id = self._topic_to_sub_id[topic]
                 if callback is not None:
@@ -128,7 +152,20 @@ class MockConnection(IBrokerConnection):
         Adds a callback for messages without specific subscription callbacks.
         """
         with self._lock:
+            if self._closed:
+                raise RuntimeError("Connection is closed")
             self._message_callbacks.append(callback)
+
+    def remove_message_callback(self, callback: MessageCallback) -> None:
+        """
+        Removes all global callbacks equal to callback. Does nothing after close.
+        """
+        with self._lock:
+            if self._closed:
+                return
+            self._message_callbacks = [
+                existing for existing in self._message_callbacks if existing != callback
+            ]
 
     def is_topic_sub(self, topic: str, sub: str) -> bool:
         """
@@ -167,6 +204,8 @@ class MockConnection(IBrokerConnection):
         Unsubscribes from the provided topic and removes any callbacks registered for it.
         """
         with self._lock:
+            if self._closed:
+                return
             sub_id = self._topic_to_sub_id.pop(topic, None)
             if sub_id is not None:
                 self._subscriptions.pop(sub_id, None)

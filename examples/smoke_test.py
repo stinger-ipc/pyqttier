@@ -166,7 +166,8 @@ def scenario_two_way_pubsub() -> None:
         assert b_inbox.messages[0].payload == b"hello-from-a"
         assert a_inbox.messages[0].payload == b"hello-from-b"
     finally:
-        del a, b
+        a.close()
+        b.close()
 
 
 # ── Scenario 2: Per-subscription vs global callback ───────────────────────────
@@ -210,7 +211,8 @@ def scenario_per_subscription_vs_global_callback() -> None:
             f"(got {len(coll_global.messages)} message(s))"
         )
     finally:
-        del a, b
+        a.close()
+        b.close()
 
 
 # ── Scenario 3: Wildcard subscriptions ────────────────────────────────────────
@@ -259,7 +261,8 @@ def scenario_wildcard_subscriptions() -> None:
         multi_payloads = {m.payload for m in coll_multi.messages}
         assert b"log1" in multi_payloads and b"log2" in multi_payloads
     finally:
-        del a, b
+        a.close()
+        b.close()
 
 
 # ── Scenario 4: Retained messages ─────────────────────────────────────────────
@@ -280,7 +283,7 @@ def scenario_retained_messages() -> None:
             ),
         )
     finally:
-        del publisher
+        publisher.close()
         time.sleep(0.2)  # ensure broker has processed the retained message
 
     subscriber = connect(f"smoke-{RUN_ID}-retained-sub")
@@ -300,8 +303,8 @@ def scenario_retained_messages() -> None:
                 cleaner, Message(topic=retained_topic, payload=b"", qos=1, retain=True)
             )
         finally:
-            del cleaner
-        del subscriber
+            cleaner.close()
+        subscriber.close()
 
 
 # ── Scenario 5: QoS levels ────────────────────────────────────────────────────
@@ -338,7 +341,8 @@ def scenario_qos_levels() -> None:
                 coll.messages[0].payload == f"qos-{level}".encode()
             ), f"QoS {level} payload mismatch: {coll.messages[0].payload!r}"
     finally:
-        del a, b
+        a.close()
+        b.close()
 
 
 # ── Scenario 6: LWT / online presence ─────────────────────────────────────────
@@ -347,7 +351,7 @@ def scenario_qos_levels() -> None:
 def scenario_lwt_online_presence() -> None:
     """
     Default LWT publishes online:true (retained) on connect.
-    When the connection is torn down via __del__, it publishes online:false.
+    When the connection is closed via close(), it publishes online:false.
     """
     monitor = connect(f"smoke-{RUN_ID}-monitor-lwt")
     try:
@@ -365,13 +369,9 @@ def scenario_lwt_online_presence() -> None:
             )
         ), "Did not receive online:true LWT message after connect"
 
-        # Tear down the connection — Mqtt5Connection publishes the offline
-        # presence message in its finalizer.  We invoke it explicitly: paho's
-        # running network-loop thread keeps the connection reachable, so a plain
-        # `del` + gc.collect() would never finalize the object promptly.
-        subject.__del__()
-        subject._lwt = None  # type: ignore[assignment]  # guard against double offline-publish on GC
-        del subject
+        # Tear down the connection.  close() publishes the offline presence
+        # message, disconnects, and stops the paho network loop.
+        subject.close()
 
         assert lwt_coll.wait_for(
             lambda: any(
@@ -389,8 +389,8 @@ def scenario_lwt_online_presence() -> None:
                 cleaner, Message(topic=lwt_topic, payload=b"", qos=1, retain=True)
             )
         finally:
-            del cleaner
-        del monitor
+            cleaner.close()
+        monitor.close()
 
 
 # ── Scenario 7: Request / response ────────────────────────────────────────────
@@ -445,7 +445,8 @@ def scenario_request_response() -> None:
             reply.correlation_data == correlation
         ), f"correlation_data mismatch: {reply.correlation_data!r} != {correlation!r}"
     finally:
-        del server, client
+        server.close()
+        client.close()
 
 
 # ── Main ───────────────────────────────────────────────────────────────────────

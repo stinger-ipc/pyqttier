@@ -2,7 +2,7 @@ from concurrent.futures import Future
 import logging
 import threading
 import uuid
-from typing import Optional, Tuple, Union, Dict, List  # noqa: F401
+from typing import Any, Optional, Tuple, Union, Dict, List  # noqa: F401
 from paho.mqtt.client import Client as MqttClient, topic_matches_sub
 from paho.mqtt.matcher import MQTTMatcher
 from paho.mqtt.subscribeoptions import SubscribeOptions
@@ -16,6 +16,19 @@ from .lwt import OnlinePresence
 from dataclasses import dataclass, replace
 
 logging.basicConfig(level=logging.DEBUG)
+
+_DISPATCH_JOIN_TIMEOUT = 2.0
+_OFFLINE_PUBLISH_TIMEOUT = 1.0
+_CLOSE_WAIT_TIMEOUT = 5.0
+
+
+def _drain(queue: Any) -> List[Any]:
+    items = []  # type: List[Any]
+    while True:
+        try:
+            items.append(queue.get_nowait())
+        except Empty:
+            return items
 
 
 class Mqtt5Connection(IBrokerConnection):
@@ -52,6 +65,10 @@ class Mqtt5Connection(IBrokerConnection):
             ($share/...) cannot use NO_LOCAL, so they keep being served by the broker.
         """
         self._logger = logging.getLogger("MqttConnection")
+        self._lifecycle_lock = threading.RLock()
+        self._close_complete = threading.Event()
+        self._closing_thread = None  # type: Optional[threading.Thread]
+        self._closed = False
         self._local_delivery = local_delivery
         self._transport = transport
         self._client_id = client_id or str(uuid.uuid4())
@@ -62,20 +79,6 @@ class Mqtt5Connection(IBrokerConnection):
             Queue()
         )  # type: Queue[Mqtt5Connection.PendingSubscription]
         self._connected: bool = False
-
-        lwt_properties = MqttProperties(PacketTypes.PUBLISH)
-        lwt_properties.ContentType = "application/json"
-        lwt_properties.MessageExpiryInterval = 60 * 60 * 24  # 1 day
-        if lwt is True or lwt is None:
-            self._lwt = OnlinePresence.default(
-                self._client_id
-            )  # type: Optional[OnlinePresence]
-        elif lwt is False:
-            self._lwt = None
-        else:
-            self._lwt = lwt
-
-        self._connect_inner_mqtt_client()
 
         self._message_handling_lock = threading.RLock()
         with self._message_handling_lock:
@@ -93,6 +96,25 @@ class Mqtt5Connection(IBrokerConnection):
 
         self._local_queue = Queue()  # type: Queue[Optional[Message]]
         self._local_thread = None  # type: Optional[threading.Thread]
+        self._publishing_lock = threading.Lock()
+        with self._publishing_lock:
+            self._publish_futures = dict()  # type: Dict[int, Future]
+        self._next_subscription_id = 10
+
+        lwt_properties = MqttProperties(PacketTypes.PUBLISH)
+        lwt_properties.ContentType = "application/json"
+        lwt_properties.MessageExpiryInterval = 60 * 60 * 24  # 1 day
+        if lwt is True or lwt is None:
+            self._lwt = OnlinePresence.default(
+                self._client_id
+            )  # type: Optional[OnlinePresence]
+        elif lwt is False:
+            self._lwt = None
+        else:
+            self._lwt = lwt
+
+        self._connect_inner_mqtt_client()
+
         if self._local_delivery:
             self._local_thread = threading.Thread(
                 target=self._local_dispatch_loop,
@@ -101,13 +123,8 @@ class Mqtt5Connection(IBrokerConnection):
             )
             self._local_thread.start()
 
-        self._publishing_lock = threading.Lock()
-        with self._publishing_lock:
-            self._publish_futures = dict()  # type: Dict[int, Future]
-
         self._logger.debug("Starting MQTT client loop")
         self._client.loop_start()
-        self._next_subscription_id = 10
 
     def _connect_inner_mqtt_client(self):
         """
@@ -147,13 +164,108 @@ class Mqtt5Connection(IBrokerConnection):
         self._client.connect_async(host, self._transport.port)
 
     def __del__(self):
-        self._logger.debug("Destructor called for MqttConnection %s", self._client_id)
-        if getattr(self, "_local_thread", None) is not None:
+        if not getattr(self, "_closed", True):
+            try:
+                self.close()
+            except Exception:
+                pass
+
+    def close(self) -> None:
+        """Closes the connection and releases paho and callback references.
+
+        Safe to call more than once and from a callback thread.  After close,
+        publish(), subscribe() and add_message_callback() raise RuntimeError;
+        unsubscribe(), remove_message_callback() and close() do nothing.
+        """
+        with self._lifecycle_lock:
+            if self._closed:
+                owner = False
+                closer = self._closing_thread
+                complete = self._close_complete
+            else:
+                owner = True
+                self._closed = True
+                closer = threading.current_thread()
+                self._closing_thread = closer
+                complete = self._close_complete
+        if owner:
+            try:
+                self._close()
+            finally:
+                with self._lifecycle_lock:
+                    self._closing_thread = None
+                    complete.set()
+            return
+        current = threading.current_thread()
+        if (
+            current is closer
+            or current is self._local_thread
+            or current is getattr(self._client, "_thread", None)
+        ):
+            # A callback thread cannot wait while the first closer joins it.
+            return
+        complete.wait(timeout=_CLOSE_WAIT_TIMEOUT)
+
+    def _close(self) -> None:
+        with self._message_handling_lock:
+            topics = list(self._subscription_ids_by_topic)
+            self._subscription_callbacks.clear()
+            self._subscription_ids_by_topic.clear()
+            self._subscription_registry.clear()
+            self._message_callbacks.clear()
+            self._subscription_matcher = MQTTMatcher()
+            _drain(self._queued_subscriptions)
+            _drain(self._local_queue)
+        if self._local_thread is not None:
             self._local_queue.put(None)
-        if self._lwt:
-            self._client.publish(**self._lwt.offline.paho_kwargs()).wait_for_publish()
-        self._client.disconnect()
-        self._client.loop_stop()
+            if self._local_thread is not threading.current_thread():
+                self._local_thread.join(timeout=_DISPATCH_JOIN_TIMEOUT)
+
+        client = self._client
+        if self._connected:
+            for topic in topics:
+                try:
+                    client.unsubscribe(topic)
+                except Exception:
+                    self._logger.debug(
+                        "Could not unsubscribe from %s during close",
+                        topic,
+                        exc_info=True,
+                    )
+            if self._lwt is not None:
+                try:
+                    info = client.publish(**self._lwt.offline.paho_kwargs())
+                    info.wait_for_publish(timeout=_OFFLINE_PUBLISH_TIMEOUT)
+                except Exception:
+                    self._logger.warning(
+                        "Could not publish offline presence during close",
+                        exc_info=True,
+                    )
+        try:
+            client.disconnect()
+        except Exception:
+            self._logger.debug("Error while disconnecting", exc_info=True)
+        try:
+            client.loop_stop()
+        except Exception:
+            self._logger.debug(
+                "Error while stopping the MQTT client loop", exc_info=True
+            )
+        client.on_connect = None
+        client.on_disconnect = None
+        client.on_message = None
+        client.on_publish = None
+        self._connected = False
+
+        with self._publishing_lock:
+            pending_futures = list(self._publish_futures.values())
+            self._publish_futures.clear()
+            pending_futures.extend(
+                pending.future for pending in _drain(self._queued_messages)
+            )
+        for fut in pending_futures:
+            if not fut.done():
+                fut.set_exception(RuntimeError("Connection is closed"))
 
     @property
     def online_topic(self) -> Optional[str]:
@@ -172,9 +284,23 @@ class Mqtt5Connection(IBrokerConnection):
         return sub_id
 
     def add_message_callback(self, callback: MessageCallback):
-        self._message_callbacks.append(callback)
+        with self._message_handling_lock:
+            if self._closed:
+                raise RuntimeError("Cannot add message callback: connection is closed")
+            self._message_callbacks.append(callback)
+
+    def remove_message_callback(self, callback: MessageCallback) -> None:
+        """Removes all global callbacks equal to callback. Does nothing after close."""
+        with self._message_handling_lock:
+            if self._closed:
+                return
+            self._message_callbacks = [
+                existing for existing in self._message_callbacks if existing != callback
+            ]
 
     def _on_message(self, client, userdata, msg):
+        if self._closed:
+            return
         self._logger.debug(
             "Got a message to %s : %s", msg.topic, msg.payload.decode(errors="replace")
         )
@@ -182,33 +308,46 @@ class Mqtt5Connection(IBrokerConnection):
 
     def _dispatch(self, message: Message) -> None:
         """Runs the callbacks for a message, whether it came from the broker or was delivered locally."""
+        if self._closed:
+            return
+        callbacks = None  # type: Optional[List[MessageCallback]]
         if len(message.subscription_ids) > 0:
-            for sub_id in message.subscription_ids:
-                with self._message_handling_lock:
+            with self._message_handling_lock:
+                if self._closed:
+                    return
+                for sub_id in message.subscription_ids:
                     if sub_id in self._subscription_callbacks:
-                        for callback in self._subscription_callbacks[sub_id]:
-                            callback(message)
-                        return
+                        callbacks = list(self._subscription_callbacks[sub_id])
+                        break
                     else:
                         self._logger.debug(
                             "No specific callback for subscription ID %d", sub_id
                         )
-            else:
-                self._logger.debug(
-                    "No matching subscription ID callbacks found for message."
-                )
+                else:
+                    self._logger.debug(
+                        "No matching subscription ID callbacks found for message."
+                    )
+            if callbacks is not None:
+                for callback in callbacks:
+                    if self._closed:
+                        return
+                    callback(message)
+                return
         else:
             self._logger.warning(
                 "No subscription ID found in message properties. This is not usual because we always provide one when subscribing."
             )
         with self._message_handling_lock:
-            for callback in self._message_callbacks:
-                callback(message)
+            callbacks = list(self._message_callbacks)
+        for callback in callbacks:
+            if self._closed:
+                return
+            callback(message)
 
     def _local_dispatch_loop(self) -> None:
         while True:
             message = self._local_queue.get()
-            if message is None:
+            if message is None or self._closed:
                 return
             try:
                 self._dispatch(message)
@@ -225,22 +364,25 @@ class Mqtt5Connection(IBrokerConnection):
         identifier, so every overlapping subscription's callbacks run.
         """
         with self._message_handling_lock:
-            matches = list(self._subscription_matcher.iter_match(message.topic))
-        for sub_id, sub_qos in matches:
-            self._local_queue.put(
-                replace(
-                    message,
-                    retain=False,
-                    qos=min(message.qos, sub_qos),
-                    subscription_ids=[sub_id],
-                    user_properties=dict(message.user_properties or {}),
-                    content_type=(
-                        ContentType(message.content_type)
-                        if message.content_type is not None
-                        else None
-                    ),
+            if self._closed:
+                return
+            for sub_id, sub_qos in list(
+                self._subscription_matcher.iter_match(message.topic)
+            ):
+                self._local_queue.put(
+                    replace(
+                        message,
+                        retain=False,
+                        qos=min(message.qos, sub_qos),
+                        subscription_ids=[sub_id],
+                        user_properties=dict(message.user_properties or {}),
+                        content_type=(
+                            ContentType(message.content_type)
+                            if message.content_type is not None
+                            else None
+                        ),
+                    )
                 )
-            )
 
     def _send_subscribe(self, topic: str, sub_id: int, qos: int) -> None:
         """Sends a SUBSCRIBE to the broker.
@@ -249,6 +391,8 @@ class Mqtt5Connection(IBrokerConnection):
         subscriptions, which cannot) and asks the broker to send retained messages on subscribe,
         since retained messages are never delivered through the local path.
         """
+        if self._closed:
+            return
         sub_props = MqttProperties(PacketTypes.SUBSCRIBE)
         sub_props.SubscriptionIdentifier = sub_id
         if self._local_delivery:
@@ -262,6 +406,8 @@ class Mqtt5Connection(IBrokerConnection):
         self._client.subscribe(topic, options=options, properties=sub_props)
 
     def _on_connect(self, client, userdata, flags, reason_code, properties):
+        if self._closed:
+            return
         if reason_code == 0:  # Connection successful
             self._connected = True
             self._logger.info(
@@ -271,6 +417,8 @@ class Mqtt5Connection(IBrokerConnection):
                 session_present=bool(getattr(flags, "session_present", False))
             )
             while not self._queued_messages.empty():
+                if self._closed:
+                    return
                 try:
                     msg = self._queued_messages.get_nowait()
                 except Empty:
@@ -279,9 +427,14 @@ class Mqtt5Connection(IBrokerConnection):
                     self._logger.info("Publishing queued up message")
                     pub_info = self._client.publish(**msg.msg.paho_kwargs())
                     with self._publishing_lock:
+                        if self._closed:
+                            msg.future.set_exception(
+                                RuntimeError("Connection is closed")
+                            )
+                            return
                         self._publish_futures[pub_info.mid] = msg.future
 
-            if self._lwt:
+            if self._lwt and not self._closed:
                 self._client.publish(**self._lwt.online.paho_kwargs())
         else:
             reason_string = getattr(properties, "ReasonString", None)
@@ -298,6 +451,8 @@ class Mqtt5Connection(IBrokerConnection):
             self._connected = False
 
     def _on_disconnect(self, client, userdata, flags, reason_code, properties):
+        if self._closed:
+            return
         self._connected = False
         self._logger.warning(
             "Disconnected from %s:%d (reason: %s)",
@@ -314,6 +469,8 @@ class Mqtt5Connection(IBrokerConnection):
         forgotten every subscription, so all active subscriptions are replayed.  If the broker
         kept the session, only subscriptions that were queued while disconnected are sent.
         """
+        if self._closed:
+            return
         queued = []  # type: List[Mqtt5Connection.PendingSubscription]
         while True:
             try:
@@ -352,6 +509,8 @@ class Mqtt5Connection(IBrokerConnection):
     def on_publish_complete(
         self, client, userdata, mid, reason_code=None, properties=None
     ):
+        if self._closed:
+            return
         self._logger.debug("Publish complete for message ID %d", mid)
         with self._publishing_lock:
             if mid in self._publish_futures:
@@ -364,18 +523,27 @@ class Mqtt5Connection(IBrokerConnection):
 
     def publish(self, message: Message) -> Future:
         """Publish a message to mqtt, or queue it if not connected yet.  Returns a Future that completes when the message is published."""
+        if self._closed:
+            raise RuntimeError("Cannot publish: connection is closed")
         fut = Future()  # type: Future
         if self._local_delivery:
             self._deliver_locally(message)
-        if self._connected:
+        if self._connected and not self._closed:
             self._logger.info("Publishing %s", message.topic)
             msg_info = self._client.publish(**message.paho_kwargs())
             with self._publishing_lock:
+                if self._closed:
+                    fut.set_exception(RuntimeError("Connection is closed"))
+                    return fut
                 self._publish_futures[msg_info.mid] = fut
         else:
             self._logger.info("Queueing %s for publishing later", message.topic)
             pending_pub = self.PendingPublish(msg=message, future=fut)
-            self._queued_messages.put(pending_pub)
+            with self._publishing_lock:
+                if self._closed:
+                    fut.set_exception(RuntimeError("Connection is closed"))
+                    return fut
+                self._queued_messages.put(pending_pub)
         return fut
 
     def subscribe(
@@ -385,6 +553,8 @@ class Mqtt5Connection(IBrokerConnection):
         Returns the subscription ID.
         """
         with self._message_handling_lock:
+            if self._closed:
+                raise RuntimeError("Cannot subscribe: connection is closed")
             existing_sub_id = self._subscription_ids_by_topic.get(topic)
             if existing_sub_id is not None:
                 if callback is not None:
@@ -407,12 +577,16 @@ class Mqtt5Connection(IBrokerConnection):
                 self._logger.warning(
                     "No callback provided for subscription to %s", topic
                 )
+            if not self._connected:
+                self._logger.debug("Pending subscription to %s", topic)
+                self._queued_subscriptions.put(
+                    self.PendingSubscription(topic, sub_id, qos)
+                )
+        if self._closed:
+            raise RuntimeError("Cannot subscribe: connection is closed")
         if self._connected:
             self._logger.debug("Subscribing to %s", topic)
             self._send_subscribe(topic, sub_id, qos)
-        else:
-            self._logger.debug("Pending subscription to %s", topic)
-            self._queued_subscriptions.put(self.PendingSubscription(topic, sub_id, qos))
         return sub_id
 
     def unsubscribe(self, topic: str) -> None:
@@ -422,6 +596,8 @@ class Mqtt5Connection(IBrokerConnection):
         queued is dropped so it is never sent to the broker.
         """
         with self._message_handling_lock:
+            if self._closed:
+                return
             sub_id = self._subscription_ids_by_topic.pop(topic, None)
             if sub_id is None:
                 self._logger.debug(
@@ -432,7 +608,7 @@ class Mqtt5Connection(IBrokerConnection):
             self._subscription_registry.pop(topic, None)
             if not topic.startswith("$share/"):
                 del self._subscription_matcher[topic]
-        if self._connected:
+        if self._connected and not self._closed:
             self._logger.debug("Unsubscribing from %s", topic)
             self._client.unsubscribe(topic)
         else:
